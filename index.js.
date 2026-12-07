@@ -1,0 +1,126 @@
+
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  downloadMediaMessage
+} from "@whiskeysockets/baileys";
+
+import P from "pino";
+import ffmpeg from "ffmpeg-static";
+import { execFile } from "child_process";
+import { promisify } from "util";
+import fs from "fs";
+import path from "path";
+
+const exec = promisify(execFile);
+
+async function iniciarBot() {
+  const { state, saveCreds } =
+    await useMultiFileAuthState("auth");
+
+  const sock = makeWASocket({
+    auth: state,
+    logger: P({ level: "silent" }),
+    printQRInTerminal: true
+  });
+
+  sock.ev.on("creds.update", saveCreds);
+
+  sock.ev.on("connection.update", ({ connection }) => {
+    if (connection === "open") {
+      console.log("BOT FIGURINHAS CONECTADO!");
+    }
+    if (connection === "close") {
+      console.log("Conexão encerrada. Reiniciando...");
+      iniciarBot();
+    }
+  });
+
+  sock.ev.on("messages.upsert", async ({ messages }) => {
+    const msg = messages[0];
+
+    if (!msg.message || msg.key.fromMe) return;
+
+    const jid = msg.key.remoteJid;
+    const video = msg.message.videoMessage;
+
+    if (!video) return;
+
+    let input, sticker, audio;
+
+    try {
+      if (video.fileLength > 15 * 1024 * 1024) {
+        await sock.sendMessage(jid, {
+          text: "Vídeo muito grande! Envie um de até 15 MB."
+        });
+        return;
+      }
+
+      await sock.sendMessage(jid, {
+        text: "🎬 Recebi seu vídeo! Preparando a figurinha..."
+      });
+
+      const buffer = await downloadMediaMessage(
+        msg, "buffer", {}, { logger: P() }
+      );
+
+      const dir = "temp";
+      fs.mkdirSync(dir, { recursive: true });
+
+      const id = Date.now();
+      input = path.join(dir, `${id}.mp4`);
+      sticker = path.join(dir, `${id}.webp`);
+      audio = path.join(dir, `${id}.mp3`);
+
+      fs.writeFileSync(input, buffer);
+
+      await exec(ffmpeg, [
+        "-y", "-i", input,
+        "-t", "6",
+        "-vf",
+        "fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva420p",
+        "-loop", "0",
+        "-an",
+        "-c:v", "libwebp",
+        "-quality", "45",
+        "-compression_level", "6",
+        sticker
+      ]);
+
+      await exec(ffmpeg, [
+        "-y", "-i", input,
+        "-vn", "-q:a", "5",
+        "-t", "60",
+        audio
+      ]);
+
+      await sock.sendMessage(jid, {
+        sticker: fs.readFileSync(sticker)
+      });
+
+      await sock.sendMessage(jid, {
+        audio: fs.readFileSync(audio),
+        mimetype: "audio/mpeg",
+        ptt: false
+      });
+
+      await sock.sendMessage(jid, {
+        text: "✅ Figurinha e áudio enviados!"
+      });
+
+    } catch (error) {
+      console.error(error);
+      await sock.sendMessage(jid, {
+        text: "❌ Não consegui converter esse vídeo."
+      });
+    } finally {
+      for (const file of [input, sticker, audio]) {
+        if (file && fs.existsSync(file)) {
+          fs.unlinkSync(file);
+        }
+      }
+    }
+  });
+}
+
+iniciarBot();
